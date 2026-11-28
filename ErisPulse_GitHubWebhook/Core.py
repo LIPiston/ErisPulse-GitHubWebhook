@@ -14,11 +14,16 @@ from .utils import (
     verify_signature,
     format_timestamp,
     is_bot_user,
+    secret_hint,
 )
 from .i18n import t, set_locale
 from .policy import decide
 from .state import (
     ObjectState,
+    config_targets,
+    primary_target,
+    state_key,
+    history_key,
     object_key,
     release_snapshot,
     diff_release,
@@ -26,6 +31,8 @@ from .state import (
 )
 from .templates import GitHubTemplates
 from .Renderer import CardRenderer
+from .api import DashboardAPI
+from . import ui as dashboard_ui
 
 
 EVENT_HANDLERS = {
@@ -62,7 +69,9 @@ class Main(BaseModule):
         self.webhook_routes = {}
         self._event_queue = {}
         self._queue_lock = asyncio.Lock()
+        self._configs_lock = asyncio.Lock()
         self._object_states = {}
+        self.api = DashboardAPI(self)
 
     @staticmethod
     def get_load_strategy():
@@ -80,7 +89,10 @@ class Main(BaseModule):
             return
 
         self._register_commands()
+        await self._migrate_configs()
         await self._restore_routes()
+        self._register_api_routes()
+        self._register_dashboard_view()
         await self._cleanup_expired_data()
 
         self.logger.info("模块加载完成")
@@ -88,6 +100,9 @@ class Main(BaseModule):
     async def on_unload(self, event):
         self.logger.info("模块卸载中...")
         await self._cleanup_queue()
+        self._unregister_api_routes()
+        self._unregister_webhook_routes()
+        self._unregister_dashboard_view()
         self.logger.info("模块卸载完成")
 
     def _load_config(self):
@@ -108,6 +123,134 @@ class Main(BaseModule):
                 config[key] = value
 
         return config
+
+    # ------------------------------------------------------------ 配置迁移
+
+    async def _migrate_configs(self):
+        """v1 -> v2：补齐 targets/webhook_path/secret_hint，且保持幂等。"""
+        async with self._configs_lock:
+            configs = self.storage.get("github_webhook:configs", []) or []
+            changed = False
+            for config in configs:
+                if self._migrate_one(config):
+                    changed = True
+            if changed:
+                self.storage.set("github_webhook:configs", configs)
+        return changed
+
+    def _migrate_one(self, config):
+        if not isinstance(config, dict):
+            return False
+        changed = False
+
+        targets = config.get("targets")
+        if not isinstance(targets, list) or not targets:
+            config["targets"] = [{
+                "platform": config.get("platform"),
+                "target_type": config.get("target_type") or "group",
+                "target_id": config.get("target_id"),
+                "bot_id": None,
+            }]
+            changed = True
+        else:
+            for target in targets:
+                if not isinstance(target, dict):
+                    continue
+                if "platform" not in target:
+                    target["platform"] = config.get("platform")
+                    changed = True
+                if "target_type" not in target:
+                    target["target_type"] = "group"
+                    changed = True
+                if "target_id" not in target:
+                    target["target_id"] = config.get("target_id")
+                    changed = True
+                if "bot_id" not in target:
+                    target["bot_id"] = None
+                    changed = True
+
+        if config.get("schema_version") != 2:
+            config["schema_version"] = 2
+            changed = True
+        if not config.get("webhook_path"):
+            config["webhook_path"] = f"/{config.get('target_id')}_{config.get('uuid')}"
+            changed = True
+        if "secret_hint" not in config:
+            config["secret_hint"] = secret_hint(config.get("webhook_secret"))
+            changed = True
+
+        if self._mirror_config(config):
+            changed = True
+        return changed
+
+    def _mirror_config(self, config):
+        primary = primary_target(config)
+        changed = False
+        for field in ("platform", "target_type", "target_id"):
+            if config.get(field) != primary.get(field):
+                config[field] = primary.get(field)
+                changed = True
+        return changed
+
+    def _get_targets(self, config):
+        return config_targets(config)
+
+    def _config_path(self, config):
+        path = config.get("webhook_path")
+        if not path:
+            path = f"/{config.get('target_id')}_{config.get('uuid')}"
+        return path if path.startswith("/") else f"/{path}"
+
+    def webhook_path_for(self, config):
+        """供 API 展示/更新使用的稳定 webhook 路径。"""
+        return self._config_path(config)
+
+    # ------------------------------------------------------------ Dashboard
+
+    def _register_api_routes(self):
+        if not self.api:
+            return
+        try:
+            self.api.register_routes(self.sdk.router)
+        except Exception as e:
+            self.logger.warning(f"注册 Dashboard API 失败: {e}")
+
+    def _unregister_api_routes(self):
+        if not self.api:
+            return
+        try:
+            self.api.unregister_routes(self.sdk.router)
+        except Exception as e:
+            self.logger.warning(f"注销 Dashboard API 失败: {e}")
+
+    def _register_dashboard_view(self):
+        dashboard = getattr(self.sdk, "Dashboard", None)
+        if not dashboard:
+            self.logger.info("Dashboard 未加载，跳过视窗注册")
+            return
+        try:
+            dashboard.register_view(
+                id=dashboard_ui.VIEW_ID,
+                titles={"zh": "GitHub Webhook", "en": "GitHub Webhook"},
+                icon_svg=dashboard_ui.ICON_SVG,
+                html_content=dashboard_ui.HTML,
+                js_content=dashboard_ui.JS,
+                css_content=dashboard_ui.CSS,
+                loader=dashboard_ui.LOADER,
+                group="group_extensions",
+            )
+            self.logger.info("Dashboard 视窗已注册")
+        except Exception as e:
+            self.logger.warning(f"注册 Dashboard 视窗失败: {e}")
+
+    def _unregister_dashboard_view(self):
+        dashboard = getattr(self.sdk, "Dashboard", None)
+        if not dashboard:
+            return
+        try:
+            dashboard.unregister_view(dashboard_ui.VIEW_ID)
+        except Exception as e:
+            self.logger.warning(f"注销 Dashboard 视窗失败: {e}")
 
     def _get_target_info(self, event):
         if event.is_group_message():
@@ -200,34 +343,40 @@ class Main(BaseModule):
             if webhook_secret.lower() == "skip" or webhook_secret == "":
                 webhook_secret = None
 
-            uuid_short = generate_uuid_short(4)
-            webhook_path = f"/{target_id}_{uuid_short}"
-
-            for _ in range(3):
-                configs = self.storage.get("github_webhook:configs", [])
-                uuid_exists = any(c.get("uuid") == uuid_short for c in configs)
-
-                if uuid_exists:
-                    uuid_short = generate_uuid_short(4)
-                    webhook_path = f"/{target_id}_{uuid_short}"
-                else:
-                    break
-
-            config_data = {
-                "uuid": uuid_short,
-                "target_id": target_id,
-                "target_type": target_type,
+            targets = [{
                 "platform": platform,
-                "repo": repo,
-                "events": events,
-                "webhook_secret": webhook_secret,
-                "enabled": True,
-                "created_at": int(time.time()),
-            }
+                "target_type": target_type,
+                "target_id": target_id,
+                "bot_id": None,
+            }]
 
-            configs = self.storage.get("github_webhook:configs", [])
-            configs.append(config_data)
-            self.storage.set("github_webhook:configs", configs)
+            async with self._configs_lock:
+                configs = self.storage.get("github_webhook:configs", [])
+                uuid_short = generate_uuid_short(4)
+                for _ in range(10):
+                    if not any(c.get("uuid") == uuid_short for c in configs):
+                        break
+                    uuid_short = generate_uuid_short(4)
+                webhook_path = f"/{target_id}_{uuid_short}"
+
+                config_data = {
+                    "schema_version": 2,
+                    "uuid": uuid_short,
+                    "webhook_path": webhook_path,
+                    "repo": repo,
+                    "events": events,
+                    "webhook_secret": webhook_secret,
+                    "secret_hint": secret_hint(webhook_secret),
+                    "enabled": True,
+                    "created_at": int(time.time()),
+                    "targets": targets,
+                    "platform": platform,
+                    "target_type": target_type,
+                    "target_id": target_id,
+                }
+
+                configs.append(config_data)
+                self.storage.set("github_webhook:configs", configs)
 
             await self._register_route(config_data)
 
@@ -262,7 +411,7 @@ class Main(BaseModule):
             msg = t("cmd.config_count", count=len(target_configs))
 
             for i, config in enumerate(target_configs, 1):
-                webhook_path = f"/GitHubWebhook/{config['target_id']}_{config['uuid']}"
+                webhook_path = f"/GitHubWebhook{self._config_path(config)}"
                 msg += t(
                     "cmd.config_item",
                     i=i,
@@ -328,12 +477,15 @@ class Main(BaseModule):
                 await event.reply(t("cmd.cancelled"))
                 return
 
-            configs = [c for c in configs if c != config_to_remove]
-            self.storage.set("github_webhook:configs", configs)
+            async with self._configs_lock:
+                configs = self.storage.get("github_webhook:configs", []) or []
+                configs = [
+                    c for c in configs
+                    if c.get("uuid") != config_to_remove.get("uuid")
+                ]
+                self.storage.set("github_webhook:configs", configs)
 
-            webhook_path = f"/GitHubWebhook/{config_to_remove['target_id']}_{config_to_remove['uuid']}"
-            if webhook_path in self.webhook_routes:
-                del self.webhook_routes[webhook_path]
+            self._unregister_route(self._config_path(config_to_remove))
 
             await event.reply(t("cmd.delete_success"))
             self.logger.info(t("cmd.deleted_log", repo=repo))
@@ -358,17 +510,23 @@ class Main(BaseModule):
         "fork": "fork",
     }
 
-    def _get_object_state(self, config) -> ObjectState:
-        key = (config.get("target_id"), config.get("repo"))
-        state = self._object_states.get(key)
+    def _get_object_state(self, config, target=None) -> ObjectState:
+        target = target or primary_target(config)
+        cache_key = (
+            config.get("uuid") or config.get("target_id"),
+            target.get("platform"),
+            target.get("target_type"),
+            target.get("target_id"),
+            config.get("repo"),
+        )
+        state = self._object_states.get(cache_key)
         if state is None:
             state = ObjectState(
                 self.storage,
-                config.get("target_id"),
-                config.get("repo"),
+                key=state_key(config, target),
                 ttl=self.config.get("state_ttl", 7 * 86400),
             )
-            self._object_states[key] = state
+            self._object_states[cache_key] = state
         return state
 
     def _build_context(self, state, event_type, event_data):
@@ -427,9 +585,13 @@ class Main(BaseModule):
         return self.renderer.available() is True
 
     async def _try_send_rendered(self, adapter, config, platform, event_type, event_data,
-                                 target_type, target_id, presentation=None, state=None):
+                                 target_type, target_id, presentation=None, state=None,
+                                 send=None):
         if not self._render_allowed(config, platform):
             return False
+
+        if send is None:
+            send = adapter.Send
 
         if presentation is None:
             presentation = decide(event_type, event_data)
@@ -448,7 +610,7 @@ class Main(BaseModule):
             return True
 
         try:
-            await adapter.Send.To(target_type, target_id).Image(png, stream=True)
+            await send.To(target_type, target_id).Image(png, stream=True)
         except Exception as e:
             self.logger.warning(f"渲染卡片发送失败，回退富文本: {e}")
             return False
@@ -458,7 +620,7 @@ class Main(BaseModule):
 
         if presentation.announce and link_text:
             try:
-                await adapter.Send.To(target_type, target_id).Text(link_text)
+                await send.To(target_type, target_id).Text(link_text)
             except Exception as e:
                 self.logger.warning(f"链接文本发送失败: {e}")
         return True
@@ -543,19 +705,20 @@ class Main(BaseModule):
                 await event.reply(error)
                 return
 
-            all_configs = self.storage.get("github_webhook:configs", [])
-            all_configs = [
-                {
-                    **c,
-                    "render": config.get("render"),
-                    "notify": config.get("notify"),
-                    "bot_allow": config.get("bot_allow"),
-                }
-                if c.get("uuid") == config.get("uuid")
-                else c
-                for c in all_configs
-            ]
-            self.storage.set("github_webhook:configs", all_configs)
+            async with self._configs_lock:
+                all_configs = self.storage.get("github_webhook:configs", []) or []
+                all_configs = [
+                    {
+                        **c,
+                        "render": config.get("render"),
+                        "notify": config.get("notify"),
+                        "bot_allow": config.get("bot_allow"),
+                    }
+                    if c.get("uuid") == config.get("uuid")
+                    else c
+                    for c in all_configs
+                ]
+                self.storage.set("github_webhook:configs", all_configs)
 
             render_word = {True: "cmd.render_state_on", False: "cmd.render_state_off", None: "cmd.render_state_auto"}
             await event.reply(t("cmd.set_saved", render=t(render_word.get(config.get("render"), "cmd.render_state_auto"))))
@@ -688,7 +851,7 @@ class Main(BaseModule):
             await event.reply(t("cmd.history_failed"))
 
     async def _restore_routes(self):
-        configs = self.storage.get("github_webhook:configs", [])
+        configs = self.storage.get("github_webhook:configs", []) or []
 
         for config in configs:
             if config.get("enabled"):
@@ -697,22 +860,46 @@ class Main(BaseModule):
         self.logger.info(f"已恢复 {len(self.webhook_routes)} 个路由")
 
     async def _register_route(self, config):
-        webhook_path = f"/{config['target_id']}_{config['uuid']}"
+        webhook_path = self._config_path(config)
 
         async def webhook_handler(request: Request) -> Dict[str, Any]:
-            return await self._webhook_request_handler(request, config)
+            return await self._webhook_request_handler(request, webhook_path)
 
-        self.sdk.router.register_http_route(
-            module_name="GitHubWebhook",
-            path=webhook_path,
-            handler=webhook_handler,
-            methods=["POST"],
-        )
-
+        if webhook_path not in self.webhook_routes:
+            self.sdk.router.register_http_route(
+                module_name="GitHubWebhook",
+                path=webhook_path,
+                handler=webhook_handler,
+                methods=["POST"],
+            )
         self.webhook_routes[webhook_path] = config
         self.logger.info(f"注册路由: {webhook_path}")
 
-    async def _webhook_request_handler(self, request, config):
+    def _unregister_route(self, webhook_path):
+        if not webhook_path:
+            return
+        try:
+            self.sdk.router.unregister_http_route("GitHubWebhook", webhook_path)
+        except Exception as e:
+            self.logger.warning(f"注销路由失败 {webhook_path}: {e}")
+        self.webhook_routes.pop(webhook_path, None)
+
+    def _unregister_webhook_routes(self):
+        for path in list(self.webhook_routes):
+            self._unregister_route(path)
+
+    def _find_config_by_path(self, webhook_path):
+        for config in self.storage.get("github_webhook:configs", []) or []:
+            if self._config_path(config) == webhook_path:
+                return config
+        return self.webhook_routes.get(webhook_path)
+
+    async def _webhook_request_handler(self, request, webhook_path):
+        config = self._find_config_by_path(webhook_path)
+        if not config:
+            return {"status": "error", "message": "Not found"}
+        if not config.get("enabled", True):
+            return {"status": "ok", "message": "Disabled"}
         try:
             body = await request.body()
             event_type = request.headers.get("X-GitHub-Event", "")
@@ -769,11 +956,10 @@ class Main(BaseModule):
                 return
 
             repo = config.get("repo", "unknown")
-            target_id = config.get("target_id")
 
             await self._save_history(config, event_type, event_data)
 
-            await self._queue_event(config, event_type, event_data, repo, target_id)
+            await self._queue_event(config, event_type, event_data, repo)
 
         except Exception as e:
             self.logger.error(f"处理事件失败: {e}", exc_info=True)
@@ -781,9 +967,7 @@ class Main(BaseModule):
 
     async def _send_error_notification(self, config, error):
         try:
-            ratelimit_key = (
-                f"github_webhook:error_ratelimit:{config['target_id']}_{config['uuid']}"
-            )
+            ratelimit_key = f"github_webhook:error_ratelimit:{config.get('uuid')}"
             last_error_time = self.storage.get(ratelimit_key, 0)
 
             current_time = int(time.time())
@@ -799,39 +983,44 @@ class Main(BaseModule):
                 + t("err.notify_hint")
             )
 
-            platform = config.get("platform")
-            target_id = config.get("target_id")
-            target_type = config.get("target_type")
-
-            adapter = self.sdk.adapter.get(platform)
-            if adapter:
-                await adapter.Send.To(target_type, target_id).Text(error_message)
-            else:
-                self.logger.error(t("err.no_adapter", platform=platform))
+            # 错误通知遍历全部目标，每个目标独立 try/except。
+            for target in self._get_targets(config):
+                platform = target.get("platform")
+                try:
+                    adapter = self.sdk.adapter.get(platform)
+                    if not adapter:
+                        self.logger.error(t("err.no_adapter", platform=platform))
+                        continue
+                    send = self._send_dsl(adapter, target.get("bot_id"))
+                    await send.To(
+                        target.get("target_type"), target.get("target_id")
+                    ).Text(error_message)
+                except Exception as e:
+                    self.logger.error(f"发送错误通知失败 ({platform}): {e}")
 
         except Exception as e:
             self.logger.error(f"发送错误通知失败: {e}")
 
     async def _save_history(self, config, event_type, event_data):
         try:
-            history_key = f"github_webhook:history:{config['target_id']}"
-            all_history = self.storage.get(history_key, {})
             repo = config.get("repo", "unknown")
-            repo_history = all_history.get(repo, [])
-
             record = {
                 "event_type": event_type,
                 "timestamp": int(time.time()),
                 "data": event_data,
             }
-            repo_history.append(record)
-
             max_records = self.config.get("max_history_records", 100)
-            if len(repo_history) > max_records:
-                repo_history = repo_history[-max_records:]
 
-            all_history[repo] = repo_history
-            self.storage.set(history_key, all_history)
+            # 每个目标独立 history key；主目标沿用旧 key。
+            for target in self._get_targets(config):
+                key = history_key(config, target)
+                all_history = self.storage.get(key, {}) or {}
+                repo_history = all_history.get(repo, []) or []
+                repo_history.append(record)
+                if len(repo_history) > max_records:
+                    repo_history = repo_history[-max_records:]
+                all_history[repo] = repo_history
+                self.storage.set(key, all_history)
 
         except Exception as e:
             self.logger.error(f"保存历史失败: {e}")
@@ -848,39 +1037,39 @@ class Main(BaseModule):
 
             for config in configs:
                 try:
-                    if state_ttl and state_ttl > 0:
-                        state = ObjectState(
-                            self.storage,
-                            config.get("target_id"),
-                            config.get("repo"),
-                            ttl=state_ttl,
-                        )
-                        cleaned_entries += state.prune()
+                    for target in self._get_targets(config):
+                        if state_ttl and state_ttl > 0:
+                            state = ObjectState(
+                                self.storage,
+                                key=state_key(config, target),
+                                ttl=state_ttl,
+                            )
+                            cleaned_entries += state.prune()
 
-                    if not (history_ttl_days and history_ttl_days > 0):
-                        continue
+                        if not (history_ttl_days and history_ttl_days > 0):
+                            continue
 
-                    history_key = f"github_webhook:history:{config.get('target_id')}"
-                    all_history = self.storage.get(history_key, {})
-                    if not all_history:
-                        continue
+                        hkey = history_key(config, target)
+                        all_history = self.storage.get(hkey, {})
+                        if not all_history:
+                            continue
 
-                    changed = False
-                    for repo in list(all_history.keys()):
-                        records = all_history.get(repo, [])
-                        kept = [
-                            r for r in records
-                            if now - r.get("timestamp", 0) < history_ttl_days * 86400
-                        ]
-                        if len(kept) != len(records):
-                            changed = True
-                        if kept:
-                            all_history[repo] = kept
-                        else:
-                            del all_history[repo]
-                    if changed:
-                        self.storage.set(history_key, all_history)
-                        cleaned_histories += 1
+                        changed = False
+                        for repo in list(all_history.keys()):
+                            records = all_history.get(repo, [])
+                            kept = [
+                                r for r in records
+                                if now - r.get("timestamp", 0) < history_ttl_days * 86400
+                            ]
+                            if len(kept) != len(records):
+                                changed = True
+                            if kept:
+                                all_history[repo] = kept
+                            else:
+                                del all_history[repo]
+                        if changed:
+                            self.storage.set(hkey, all_history)
+                            cleaned_histories += 1
                 except Exception as e:
                     self.logger.warning(f"清理 {config.get('repo')} 数据失败: {e}")
 
@@ -914,19 +1103,31 @@ class Main(BaseModule):
                 return ("Text", templates["text"])
 
     async def _send_with_format(
-        self, adapter, target_type: str, target_id: str, format_content: tuple
+        self, send, target_type: str, target_id: str, format_content: tuple
     ) -> None:
         format_name, content = format_content
 
         if format_name == "Html":
-            await adapter.Send.To(target_type, target_id).Html(content)
+            await send.To(target_type, target_id).Html(content)
         elif format_name == "Markdown":
-            await adapter.Send.To(target_type, target_id).Markdown(content)
+            await send.To(target_type, target_id).Markdown(content)
         else:
-            await adapter.Send.To(target_type, target_id).Text(content)
+            await send.To(target_type, target_id).Text(content)
 
-    async def _queue_event(self, config, event_type, event_data, repo, target_id):
-        queue_key = f"{target_id}:{repo}:{event_type}"
+    def _send_dsl(self, adapter, bot_id):
+        """获取发送 DSL；目标指定 bot_id 时优先使用 Using。"""
+        send = adapter.Send
+        if bot_id:
+            using = getattr(send, "Using", None)
+            if callable(using):
+                try:
+                    return using(bot_id)
+                except Exception as e:
+                    self.logger.warning(f"Using({bot_id}) 调用失败，回退默认 Bot: {e}")
+        return send
+
+    async def _queue_event(self, config, event_type, event_data, repo):
+        queue_key = f"{config.get('uuid') or config.get('target_id')}:{repo}:{event_type}"
 
         async with self._queue_lock:
             if queue_key in self._event_queue:
@@ -952,7 +1153,6 @@ class Main(BaseModule):
                     "event_type": event_type,
                     "events": [event_data],
                     "repo": repo,
-                    "target_id": target_id,
                     "created_at": time.time(),
                     "updated_at": time.time(),
                     "task": asyncio.create_task(self._process_event_queue(queue_key)),
@@ -993,50 +1193,62 @@ class Main(BaseModule):
             self.logger.error(f"处理队列事件失败 ({queue_key}): {e}", exc_info=True)
 
     async def _send_single_event(self, config, event_type, event_data, repo):
-        try:
-            platform = config.get("platform")
-            target_id = config.get("target_id")
-            target_type = config.get("target_type")
-
-            adapter = self.sdk.adapter.get(platform)
-            if not adapter:
-                self.logger.error(t("err.no_adapter", platform=platform))
-                return
-
-            state = self._get_object_state(config)
-            context = self._build_context(state, event_type, event_data)
-            presentation = decide(event_type, event_data, context)
-
-            if presentation.skip:
-                self.logger.info(f"按策略跳过 {event_type}.{event_data.get('action', '')}: {repo}")
-                return
-
-            if await self._try_send_rendered(
-                adapter, config, platform, event_type, event_data, target_type, target_id,
-                presentation=presentation, state=state,
-            ):
-                self._update_state(state, event_type, event_data)
-                self.logger.info(f"发送 {event_type} 事件渲染卡片: {repo}")
-                return
-
-            # 渲染不可用：独立事件回退富文本，更新类事件只发一行短文本
-            if presentation.announce:
-                message_templates = format_message(event_type, event_data)
-                format_name, content = self._select_best_format(platform, message_templates)
-                await self._send_with_format(
-                    adapter, target_type, target_id, (format_name, content)
+        failures = []
+        for target in self._get_targets(config):
+            try:
+                await self._send_to_target(config, target, event_type, event_data, repo)
+            except Exception as e:
+                label = (
+                    f"{target.get('platform')}:{target.get('target_type')}:"
+                    f"{target.get('target_id')}"
                 )
-            else:
-                built = self.renderer.build(event_type, event_data, presentation.variant, presentation.delta)
-                short_text = built[2] if built else ""
-                if short_text:
-                    await adapter.Send.To(target_type, target_id).Text(short_text)
+                self.logger.error(f"发送事件失败 ({label}): {e}", exc_info=True)
+                failures.append(f"{label}: {e}")
 
+        if failures:
+            await self._send_error_notification(config, "; ".join(failures))
+
+    async def _send_to_target(self, config, target, event_type, event_data, repo):
+        platform = target.get("platform")
+        target_id = target.get("target_id")
+        target_type = target.get("target_type")
+
+        adapter = self.sdk.adapter.get(platform)
+        if not adapter:
+            raise RuntimeError(t("err.no_adapter", platform=platform))
+
+        send = self._send_dsl(adapter, target.get("bot_id"))
+        state = self._get_object_state(config, target)
+        context = self._build_context(state, event_type, event_data)
+        presentation = decide(event_type, event_data, context)
+
+        if presentation.skip:
+            self.logger.info(f"按策略跳过 {event_type}.{event_data.get('action', '')}: {repo}")
+            return
+
+        if await self._try_send_rendered(
+            adapter, config, platform, event_type, event_data, target_type, target_id,
+            presentation=presentation, state=state, send=send,
+        ):
             self._update_state(state, event_type, event_data)
-            self.logger.info(f"发送 {event_type} 事件通知: {repo}")
+            self.logger.info(f"发送 {event_type} 事件渲染卡片: {repo} -> {platform}/{target_id}")
+            return
 
-        except Exception as e:
-            self.logger.error(f"发送事件失败: {e}", exc_info=True)
+        # 渲染不可用：独立事件回退富文本，更新类事件只发一行短文本
+        if presentation.announce:
+            message_templates = format_message(event_type, event_data)
+            format_name, content = self._select_best_format(platform, message_templates)
+            await self._send_with_format(
+                send, target_type, target_id, (format_name, content)
+            )
+        else:
+            built = self.renderer.build(event_type, event_data, presentation.variant, presentation.delta)
+            short_text = built[2] if built else ""
+            if short_text:
+                await send.To(target_type, target_id).Text(short_text)
+
+        self._update_state(state, event_type, event_data)
+        self.logger.info(f"发送 {event_type} 事件通知: {repo} -> {platform}/{target_id}")
 
     def _combine_push_events(self, events):
         if not events:
