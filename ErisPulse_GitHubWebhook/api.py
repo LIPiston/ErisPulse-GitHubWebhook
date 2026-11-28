@@ -5,6 +5,7 @@
 """
 
 import inspect
+import math
 import re
 import secrets
 
@@ -25,6 +26,17 @@ except Exception:  # pragma: no cover - 无宿主测试替身
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _TARGET_TYPES = {"group", "user", "channel", "guild", "thread", "global"}
 _GROUP_METHODS = ("get_groups", "get_group_list", "get_chat_list")
+_DETAIL_TYPE_ALIASES = {
+    "group": "group",
+    "private": "user",
+    "dm": "user",
+    "user": "user",
+    "channel": "channel",
+    "guild": "guild",
+    "thread": "thread",
+}
+_DEFAULT_SESSION_SECONDS = 7 * 86400
+_MAX_SESSION_LIMIT = 200
 
 API_PATHS = [
     "/api/configs",
@@ -32,6 +44,7 @@ API_PATHS = [
     "/api/configs/{uuid}/secret/generate",
     "/api/configs/{uuid}/history",
     "/api/groups",
+    "/api/sessions",
 ]
 
 
@@ -100,6 +113,7 @@ class DashboardAPI:
             ("/api/configs/{uuid}/secret/generate", ["POST"], self.generate_secret),
             ("/api/configs/{uuid}/history", ["GET"], self.get_history),
             ("/api/groups", ["GET"], self.get_groups),
+            ("/api/sessions", ["GET"], self.get_sessions),
         ]
         for path, methods, handler in routes:
             router.register_http_route(
@@ -399,6 +413,72 @@ class DashboardAPI:
             return self._json({"groups": [], "supported": False})
         return self._json({"groups": groups, "supported": True})
 
+    async def get_sessions(self, request):
+        """返回最近消息中的去重会话，供 Dashboard 目标行快速选择。
+
+        仅返回 platform/target_type/target_id/last_ts/message_count，绝不返回
+        消息正文或 meta。transcript API 缺失/异常/返回非 list 时返回 200 +
+        supported=false，让前端继续使用手动填写。
+        """
+        denied = self._verify(request)
+        if denied is not None:
+            return denied
+
+        target_type = str(self._param(request, "target_type", "group") or "group").strip().lower()
+        platform = str(self._param(request, "platform", "") or "").strip()
+        try:
+            seconds = int(self._param(request, "seconds", _DEFAULT_SESSION_SECONDS)
+                          or _DEFAULT_SESSION_SECONDS)
+        except (TypeError, ValueError):
+            seconds = _DEFAULT_SESSION_SECONDS
+        seconds = max(60, min(seconds, 90 * 86400))
+        try:
+            limit = int(self._param(request, "limit", _MAX_SESSION_LIMIT) or _MAX_SESSION_LIMIT)
+        except (TypeError, ValueError):
+            limit = _MAX_SESSION_LIMIT
+        limit = max(1, min(limit, _MAX_SESSION_LIMIT))
+
+        records = await self._recent_messages(seconds, limit)
+        if records is None:
+            return self._json({"sessions": [], "supported": False})
+
+        try:
+            sessions = _normalize_sessions(records)
+        except Exception:
+            # 单条畸形记录不应让整个最近会话 API 变成 500。
+            return self._json({"sessions": [], "supported": False})
+        if target_type and target_type != "all":
+            sessions = [item for item in sessions if item["target_type"] == target_type]
+        if platform:
+            sessions = [item for item in sessions if item["platform"] == platform]
+        sessions.sort(key=lambda item: item.get("last_ts") or 0, reverse=True)
+        return self._json({"sessions": sessions, "supported": True})
+
+    async def _recent_messages(self, seconds, limit):
+        """防御性调用 sdk.transcript.recent，失败统一返回 None。"""
+        transcript = getattr(self._m.sdk, "transcript", None)
+        recent = getattr(transcript, "recent", None)
+        if not callable(recent):
+            return None
+        try:
+            result = recent(seconds=seconds, limit=limit)
+        except TypeError:
+            # 兼容不接受关键字参数的真实/旧版实现。
+            try:
+                result = recent(seconds, limit)
+            except Exception:
+                return None
+        except Exception:
+            return None
+        try:
+            if inspect.isawaitable(result):
+                result = await result
+        except Exception:
+            return None
+        if not isinstance(result, list):
+            return None
+        return result
+
     async def _query_groups(self, platform):
         if not platform:
             return None
@@ -443,6 +523,58 @@ def _normalize_groups(result):
         elif item is not None:
             groups.append({"id": str(item), "name": str(item)})
     return groups
+
+
+def _normalize_timestamp(value):
+    """把任意来源的时间戳归一化为有限的 int/float，无法解析时回退 0。"""
+    try:
+        timestamp = float(value)
+    except Exception:
+        return 0
+    if not math.isfinite(timestamp):
+        return 0
+    if timestamp.is_integer():
+        return int(timestamp)
+    return timestamp
+
+
+def _normalize_sessions(records):
+    """把 transcript 记录按 session_key 聚合为去重会话，忽略正文与 meta。"""
+    sessions = {}
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        key = record.get("session_key")
+        if not isinstance(key, str):
+            continue
+        parts = key.split(":", 2)
+        if len(parts) != 3:
+            continue
+        platform, detail_type, target_id = (part.strip() for part in parts)
+        if not platform or not target_id:
+            continue
+        detail_type = detail_type.lower()
+        target_type = _DETAIL_TYPE_ALIASES.get(detail_type, detail_type)
+        if not target_type:
+            continue
+
+        timestamp = _normalize_timestamp(record.get("ts", record.get("timestamp", 0)))
+
+        ident = (platform, target_type, target_id)
+        session = sessions.get(ident)
+        if session is None:
+            sessions[ident] = {
+                "platform": platform,
+                "target_type": target_type,
+                "target_id": target_id,
+                "last_ts": timestamp,
+                "message_count": 1,
+            }
+        else:
+            session["message_count"] += 1
+            if timestamp > session["last_ts"]:
+                session["last_ts"] = timestamp
+    return list(sessions.values())
 
 
 def _now():

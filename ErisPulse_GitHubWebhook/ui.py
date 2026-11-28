@@ -39,7 +39,7 @@ HTML = """
             <div id="ghw-events" class="ghw-events"></div>
         </div>
         <div class="ghw-field">
-            <label>投递目标</label>
+            <label>投递目标 <span class="ghw-muted">最近会话（可选）/ 手动输入</span></label>
             <div id="ghw-targets"></div>
             <button class="btn btn-secondary ghw-mt" onclick="ghwAddTargetRow()">+ 添加目标</button>
         </div>
@@ -91,6 +91,7 @@ var GHW_TYPES = ["group", "user", "channel", "guild", "thread", "global"];
 var ghwState = {
     adapters: [],
     configs: [],
+    sessions: [],
     editing: null,
     eventPicker: null,
     eventSet: new Set(),
@@ -128,6 +129,7 @@ function ghwEsc(value) {
 async function loadGitHubWebhookView() {
     ghwResetForm();
     await ghwLoadAdapters();
+    await ghwLoadSessions();
     await ghwLoadConfigs();
 }
 
@@ -138,6 +140,15 @@ async function ghwLoadAdapters() {
         ghwState.adapters = (data && data.adapters) || [];
     } catch (e) {
         ghwState.adapters = [];
+    }
+}
+
+async function ghwLoadSessions() {
+    try {
+        var data = await ghwApi('/api/sessions?target_type=group&limit=200');
+        ghwState.sessions = (data && data.sessions) || [];
+    } catch (e) {
+        ghwState.sessions = [];
     }
 }
 
@@ -165,7 +176,13 @@ async function ghwLoadConfigs() {
                 '<div class="ghw-muted">' + ghwEsc((config.events || []).join(', ')) + ' · ' +
                 (config.enabled ? '启用' : '禁用') + ' · secret ' + secret + '</div>' +
                 '<div class="ghw-targets">' + targets + '</div>' +
-                '<div class="ghw-url">' + ghwEsc(config.webhook_url || '') + '</div>' +
+                '<div class="ghw-url-row">' +
+                '<span class="ghw-url">' + ghwEsc(config.webhook_url || '') + '</span>' +
+                (config.webhook_url
+                    ? '<button class="btn btn-secondary ghw-copy" data-url="' + ghwEsc(config.webhook_url) +
+                      '" onclick="ghwCopyUrl(this)">复制</button>'
+                    : '') +
+                '</div>' +
                 '</div>' +
                 '<div class="ghw-item-actions">' +
                 '<button class="btn btn-secondary" onclick="ghwOpenEdit(\\'' + ghwEsc(config.uuid) + '\\')">编辑</button>' +
@@ -322,48 +339,106 @@ function ghwAddTargetRow(target) {
     row.innerHTML =
         '<select class="ghw-input ghw-t-platform" onchange="ghwOnTargetPlatform(this)">' +
         ghwPlatformOptions(target.platform || '') + '</select>' +
-        '<select class="ghw-input ghw-t-type">' + ghwTypeOptions(target.target_type || 'group') + '</select>' +
-        '<input class="ghw-input ghw-t-id" placeholder="群/用户 ID（可手填）" value="' + ghwEsc(target.target_id || '') + '">' +
-        '<select class="ghw-input ghw-t-group" style="display:none" onchange="ghwOnGroupPick(this)">' +
-        '<option value="">选择群聊…</option></select>' +
+        '<select class="ghw-input ghw-t-type" onchange="ghwOnTargetType(this)">' +
+        ghwTypeOptions(target.target_type || 'group') + '</select>' +
+        '<select class="ghw-input ghw-t-session" title="最近会话（可选）" onchange="ghwOnSessionPick(this)">' +
+        '<option value="">最近会话（可选）</option></select>' +
+        '<input class="ghw-input ghw-t-id" placeholder="手动输入 群/用户 ID（可手填）" value="' + ghwEsc(target.target_id || '') + '">' +
         '<select class="ghw-input ghw-t-bot">' + ghwBotOptions(target.platform || '', target.bot_id || '') + '</select>' +
         '<button class="btn btn-danger" onclick="this.parentNode.remove()">移除</button>';
     host.appendChild(row);
-    if (target.platform) ghwLoadGroups(target.platform, row);
+    ghwRefreshSessions(row);
+    if (target.target_id) ghwPreserveSession(row, target);
 }
 
 function ghwOnTargetPlatform(select) {
     var row = select.parentNode;
     var bot = row.querySelector('.ghw-t-bot');
     if (bot) bot.innerHTML = ghwBotOptions(select.value, '');
-    ghwLoadGroups(select.value, row);
+    ghwRefreshSessions(row);
 }
 
-async function ghwLoadGroups(platform, row) {
-    var select = row.querySelector('.ghw-t-group');
+function ghwOnTargetType(select) {
+    ghwRefreshSessions(select.parentNode);
+}
+
+function ghwSessionValue(session) {
+    return JSON.stringify([session.platform, session.target_type, session.target_id]);
+}
+
+function ghwRefreshSessions(row) {
+    var select = row.querySelector('.ghw-t-session');
     if (!select) return;
-    select.style.display = 'none';
-    select.innerHTML = '<option value="">选择群聊…</option>';
-    if (!platform) return;
-    try {
-        var data = await ghwApi('/api/groups?platform=' + encodeURIComponent(platform));
-        if (!data || !data.supported || !(data.groups || []).length) return;
-        (data.groups || []).forEach(function (group) {
-            var option = document.createElement('option');
-            option.value = String(group.id);
-            option.textContent = (group.name || group.id) + ' (' + group.id + ')';
-            select.appendChild(option);
-        });
-        select.style.display = '';
-    } catch (e) {
-        // 群列表是 best-effort，失败时保留手填输入框。
-    }
+    var platformEl = row.querySelector('.ghw-t-platform');
+    var typeEl = row.querySelector('.ghw-t-type');
+    var platform = platformEl ? platformEl.value : '';
+    var type = typeEl ? typeEl.value : 'group';
+
+    select.innerHTML = '';
+    var placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent = '最近会话（可选）';
+    select.appendChild(placeholder);
+
+    var count = 0;
+    (ghwState.sessions || []).forEach(function (session) {
+        if (platform && session.platform !== platform) return;
+        if (type && session.target_type !== type) return;
+        count++;
+        var option = document.createElement('option');
+        option.value = ghwSessionValue(session);
+        var label = session.platform + ':' + session.target_type + ':' + session.target_id;
+        if (session.message_count) label += ' (' + session.message_count + ' 条)';
+        option.textContent = label;
+        select.appendChild(option);
+    });
+    if (!count) placeholder.textContent = '最近会话（可选，无匹配，可手填）';
 }
 
-function ghwOnGroupPick(select) {
+function ghwPreserveSession(row, target) {
+    var select = row.querySelector('.ghw-t-session');
+    if (!select || !target || !target.target_id) return;
+    Array.prototype.forEach.call(select.options, function (option) {
+        if (!option.value) return;
+        try {
+            var parts = JSON.parse(option.value);
+            if (parts[0] === target.platform && parts[1] === target.target_type &&
+                String(parts[2]) === String(target.target_id)) {
+                select.value = option.value;
+            }
+        } catch (e) {}
+    });
+}
+
+function ghwOnSessionPick(select) {
+    if (!select.value) return;
     var row = select.parentNode;
-    var input = row.querySelector('.ghw-t-id');
-    if (input && select.value) input.value = select.value;
+    var parts;
+    try { parts = JSON.parse(select.value); } catch (e) { return; }
+    if (!Array.isArray(parts) || parts.length < 3) return;
+    var platform = String(parts[0] || '');
+    var targetType = String(parts[1] || 'group');
+    var targetId = String(parts[2] || '');
+    var platformEl = row.querySelector('.ghw-t-platform');
+    var typeEl = row.querySelector('.ghw-t-type');
+    var idEl = row.querySelector('.ghw-t-id');
+    if (platformEl && platform) {
+        var found = false;
+        Array.prototype.forEach.call(platformEl.options, function (option) {
+            if (option.value === platform) found = true;
+        });
+        if (!found) {
+            var option = document.createElement('option');
+            option.value = platform;
+            option.textContent = platform;
+            platformEl.appendChild(option);
+        }
+        platformEl.value = platform;
+    }
+    if (typeEl && targetType) typeEl.value = targetType;
+    if (idEl) idEl.value = targetId;
+    var bot = row.querySelector('.ghw-t-bot');
+    if (bot) bot.innerHTML = ghwBotOptions(platform, '');
 }
 
 function ghwCollectTargets() {
@@ -422,7 +497,8 @@ async function ghwGenerateSecret() {
             if (box) {
                 box.style.display = '';
                 box.innerHTML = '新 Secret（只显示一次，请立即复制）: <code>' + ghwEsc(data.secret) + '</code> ' +
-                    '<button class="btn btn-secondary" onclick="ghwCopyText(\\'' + ghwEsc(data.secret) + '\\')">复制</button>';
+                    '<button class="btn btn-secondary" data-copy="' + ghwEsc(data.secret) +
+                    '" onclick="ghwCopyData(this)">复制</button>';
             }
             await ghwLoadConfigs();
         } catch (e) {
@@ -440,13 +516,67 @@ async function ghwGenerateSecret() {
     if (box) {
         box.style.display = '';
         box.innerHTML = '新 Secret（保存后只显示掩码，请立即复制）: <code>' + ghwEsc(value) + '</code> ' +
-            '<button class="btn btn-secondary" onclick="ghwCopyText(\\'' + ghwEsc(value) + '\\')">复制</button>';
+            '<button class="btn btn-secondary" data-copy="' + ghwEsc(value) +
+            '" onclick="ghwCopyData(this)">复制</button>';
     }
 }
 
-function ghwCopyText(text) {
-    if (navigator.clipboard) navigator.clipboard.writeText(text);
-    else alert(text);
+async function ghwCopyText(text, trigger) {
+    text = String(text == null ? '' : text);
+    var ok = false;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        try {
+            await navigator.clipboard.writeText(text);
+            ok = true;
+        } catch (e) {
+            ok = false;
+        }
+    }
+    if (!ok) {
+        try {
+            var area = document.createElement('textarea');
+            area.value = text;
+            area.setAttribute('readonly', '');
+            area.style.position = 'fixed';
+            area.style.top = '-1000px';
+            area.style.opacity = '0';
+            document.body.appendChild(area);
+            area.focus();
+            area.select();
+            try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+            document.body.removeChild(area);
+        } catch (e) {
+            ok = false;
+        }
+    }
+    ghwCopyStatus(trigger, ok);
+    if (!ok) alert(text);
+    return ok;
+}
+
+function ghwCopyStatus(trigger, ok) {
+    if (!trigger || typeof trigger.textContent === 'undefined') return;
+    var original = trigger.getAttribute('data-ghw-label');
+    if (original === null) {
+        original = trigger.textContent;
+        trigger.setAttribute('data-ghw-label', original);
+    }
+    trigger.textContent = ok ? '已复制' : '复制失败';
+    setTimeout(function () {
+        if (trigger.getAttribute('data-ghw-label') === original) {
+            trigger.textContent = original;
+        }
+    }, 1500);
+}
+
+function ghwCopyUrl(button) {
+    if (!button) return;
+    ghwCopyText(button.getAttribute('data-url') || '', button);
+}
+
+function ghwCopyData(button) {
+    if (!button) return;
+    ghwCopyText(button.getAttribute('data-copy') || '', button);
 }
 
 async function ghwDelete(uuid, repo) {
@@ -535,11 +665,14 @@ CSS = """
 .ghw-targets { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; }
 .ghw-badge { background: var(--bg-s); border: 1px solid var(--bd); border-radius: 999px; padding: 2px 9px; font-size: 12px; color: var(--tx-s); }
 .ghw-url { margin-top: 8px; color: var(--tx-t); font-family: monospace; font-size: 12px; word-break: break-all; }
+.ghw-url-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 8px; }
+.ghw-url-row .ghw-url { margin-top: 0; flex: 1; min-width: 160px; }
+.ghw-url-row .ghw-copy { flex: none; }
 .ghw-target-row { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; flex-wrap: wrap; }
 .ghw-target-row .ghw-t-platform { width: 130px; }
 .ghw-target-row .ghw-t-type { width: 100px; }
 .ghw-target-row .ghw-t-id { flex: 1; min-width: 130px; }
-.ghw-target-row .ghw-t-group { width: 150px; }
+.ghw-target-row .ghw-t-session { width: 190px; }
 .ghw-target-row .ghw-t-bot { width: 130px; }
 .ghw-actions { display: flex; gap: 8px; align-items: center; margin-top: 18px; }
 .ghw-events { display: flex; flex-wrap: wrap; gap: 10px; }

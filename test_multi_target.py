@@ -35,8 +35,10 @@ except ImportError:
 
 from ErisPulse_GitHubWebhook import i18n  # noqa: E402
 from ErisPulse_GitHubWebhook import state as state_mod  # noqa: E402
+from ErisPulse_GitHubWebhook import api as api_mod  # noqa: E402
 from ErisPulse_GitHubWebhook.utils import secret_hint  # noqa: E402
 import ErisPulse_GitHubWebhook.Core as core_mod  # noqa: E402
+from ErisPulse_GitHubWebhook import ui as ui_mod  # noqa: E402
 
 
 failures = []
@@ -197,7 +199,8 @@ class FakeDashboard:
 
 
 class FakeSDK:
-    def __init__(self, storage=None, dashboard=None, adapters=None, base_url="http://example.test"):
+    def __init__(self, storage=None, dashboard=None, adapters=None, base_url="http://example.test",
+                 transcript=None):
         self.logger = FakeLogger()
         self.storage = storage or FakeStorage()
         self.config = FakeConfig({
@@ -216,6 +219,35 @@ class FakeSDK:
         self.router = FakeRouter()
         if dashboard is not None:
             self.Dashboard = dashboard
+        if transcript is not None:
+            self.transcript = transcript
+
+
+class FakeTranscript:
+    """sdk.transcript.recent 替身，记录调用参数。"""
+
+    def __init__(self, records=None, error=None):
+        self.records = records
+        self.error = error
+        self.calls = []
+
+    def recent(self, seconds=None, limit=None, session_key=None):
+        self.calls.append({"seconds": seconds, "limit": limit, "session_key": session_key})
+        if self.error is not None:
+            raise self.error
+        return self.records
+
+
+class FakeTranscriptPositional:
+    """只接受位置参数的实现，用于验证 api 的 TypeError fallback。"""
+
+    def __init__(self, records):
+        self.records = records
+        self.calls = []
+
+    def recent(self, seconds, limit):
+        self.calls.append({"seconds": seconds, "limit": limit})
+        return self.records
 
 
 class FakeReply:
@@ -263,8 +295,9 @@ class FakeRequest:
         return self._body
 
 
-def make_main(storage=None, dashboard=None, adapters=None):
-    sdk = FakeSDK(storage=storage, dashboard=dashboard, adapters=adapters)
+def make_main(storage=None, dashboard=None, adapters=None, transcript=None):
+    sdk = FakeSDK(storage=storage, dashboard=dashboard, adapters=adapters,
+                  transcript=transcript)
     core_mod.sdk = sdk
     i18n.set_locale("zh-CN")
     return core_mod.Main()
@@ -695,7 +728,209 @@ def test_groups_best_effort():
     check("群列表: 未知平台不 500", missing.get("supported") is False)
 
 
-# ---------------------------------------------------------------- 5. 生命周期
+def test_sessions_api_auth_and_unsupported():
+    storage = FakeStorage()
+    dashboard = FakeDashboard()
+
+    no_dashboard = make_main(storage)
+    denied = asyncio.run(no_dashboard.api.get_sessions(FakeRequest(headers=auth_headers())))
+    check("最近会话: 无 Dashboard 返回 503", status_of(denied) == 503, repr(body_of(denied)))
+
+    main = make_main(storage, dashboard=dashboard)
+    unauth = asyncio.run(main.api.get_sessions(FakeRequest(headers={})))
+    check("最近会话: 无 token 401", status_of(unauth) == 401, repr(body_of(unauth)))
+    bad_token = asyncio.run(main.api.get_sessions(FakeRequest(
+        headers={"Authorization": "Bearer bad"})))
+    check("最近会话: 无效 token 401", status_of(bad_token) == 401)
+
+    missing = asyncio.run(main.api.get_sessions(FakeRequest(headers=auth_headers())))
+    missing_data = body_of(missing)
+    check("最近会话: transcript 缺失 supported=false 且 200",
+          status_of(missing) == 200 and missing_data.get("supported") is False
+          and missing_data.get("sessions") == [], repr(missing_data))
+
+    broken = make_main(storage, dashboard=dashboard,
+                       transcript=FakeTranscript(error=RuntimeError("boom")))
+    broken_resp = asyncio.run(broken.api.get_sessions(FakeRequest(headers=auth_headers())))
+    broken_data = body_of(broken_resp)
+    check("最近会话: transcript 异常 supported=false 且 200",
+          status_of(broken_resp) == 200 and broken_data.get("supported") is False
+          and broken_data.get("sessions") == [], repr(broken_data))
+
+    not_list = make_main(storage, dashboard=dashboard,
+                         transcript=FakeTranscript(records={"unexpected": True}))
+    not_list_resp = asyncio.run(not_list.api.get_sessions(FakeRequest(headers=auth_headers())))
+    not_list_data = body_of(not_list_resp)
+    check("最近会话: transcript 非 list supported=false 且 200",
+          status_of(not_list_resp) == 200 and not_list_data.get("supported") is False
+          and not_list_data.get("sessions") == [], repr(not_list_data))
+
+
+def test_sessions_api_dedup_filter_and_privacy():
+    records = [
+        {"session_key": "qq:group:g1", "ts": 100, "text": "secret message", "meta": {"a": 1}},
+        {"session_key": "qq:group:g1", "ts": 150, "text": "another secret", "meta": {"b": 2}},
+        {"session_key": "tg:group:g2", "ts": 120, "text": "hi", "meta": {}},
+        {"session_key": "qq:private:u1", "ts": 130, "text": "private text", "meta": {}},
+        {"session_key": "malformed", "ts": 140, "text": "ignored", "meta": {}},
+        {"session_key": "qq:group:", "ts": 145, "text": "ignored too", "meta": {}},
+    ]
+    transcript = FakeTranscript(records=records)
+    main = make_main(FakeStorage(), dashboard=FakeDashboard(), transcript=transcript)
+
+    resp = asyncio.run(main.api.get_sessions(FakeRequest(headers=auth_headers())))
+    data = body_of(resp)
+    sessions = data.get("sessions") or []
+    by_id = {item.get("target_id"): item for item in sessions}
+
+    check("最近会话: 默认只返回 group", status_of(resp) == 200
+          and data.get("supported") is True and set(by_id) == {"g1", "g2"}, repr(data))
+    check("最近会话: 按 session_key 去重并计数",
+          by_id.get("g1", {}).get("message_count") == 2
+          and by_id.get("g1", {}).get("last_ts") == 150, repr(by_id.get("g1")))
+    check("最近会话: 字段仅 platform/type/id/last_ts/count",
+          all(set(item) == {"platform", "target_type", "target_id", "last_ts", "message_count"}
+              for item in sessions), repr(sessions))
+
+    dumped = json.dumps(data)
+    check("最近会话: 不泄露 text/meta/正文",
+          '"text"' not in dumped and '"meta"' not in dumped
+          and "secret message" not in dumped and "private text" not in dumped,
+          dumped)
+
+    check("最近会话: 防御性调用默认窗口与上限",
+          transcript.calls and transcript.calls[0]["seconds"] == 7 * 86400
+          and transcript.calls[0]["limit"] == 200, repr(transcript.calls))
+
+    filtered = body_of(asyncio.run(main.api.get_sessions(FakeRequest(
+        headers=auth_headers(), query={"platform": "qq"}))))
+    check("最近会话: platform 过滤",
+          [item["target_id"] for item in filtered.get("sessions", [])] == ["g1"],
+          repr(filtered))
+
+    users = body_of(asyncio.run(main.api.get_sessions(FakeRequest(
+        headers=auth_headers(), query={"target_type": "user"}))))
+    check("最近会话: target_type 过滤并归一 private->user",
+          [item["target_id"] for item in users.get("sessions", [])] == ["u1"],
+          repr(users))
+
+    every = body_of(asyncio.run(main.api.get_sessions(FakeRequest(
+        headers=auth_headers(), query={"target_type": "all"}))))
+    check("最近会话: target_type=all 返回所有类型",
+          {item["target_id"] for item in every.get("sessions", [])} == {"g1", "g2", "u1"},
+          repr(every))
+
+
+def test_sessions_api_malformed_timestamps():
+    class BadFloat:
+        def __float__(self):
+            raise RuntimeError("boom")
+
+    records = [
+        {"session_key": "qq:group:g-int", "ts": 100},
+        {"session_key": "qq:group:g-str", "ts": "160"},
+        {"session_key": "qq:group:g-float", "ts": 150.5},
+        {"session_key": "qq:group:g-none", "ts": None},
+        {"session_key": "qq:group:g-text", "ts": "not-a-number"},
+        {"session_key": "qq:group:g-huge", "ts": 10 ** 400},
+        {"session_key": "qq:group:g-nan", "ts": float("nan")},
+        {"session_key": "qq:group:g-inf", "ts": float("inf")},
+        {"session_key": "qq:group:g-obj", "ts": BadFloat()},
+        {"session_key": "qq:group:g-missing"},
+    ]
+    main = make_main(FakeStorage(), dashboard=FakeDashboard(),
+                     transcript=FakeTranscript(records=records))
+    resp = asyncio.run(main.api.get_sessions(FakeRequest(headers=auth_headers())))
+    data = body_of(resp)
+    sessions = data.get("sessions") or []
+    by_id = {item.get("target_id"): item for item in sessions}
+
+    check("最近会话: 畸形 timestamp 不导致 500",
+          status_of(resp) == 200 and data.get("supported") is True
+          and set(by_id) == {
+              "g-int", "g-str", "g-float", "g-none", "g-text",
+              "g-huge", "g-nan", "g-inf", "g-obj", "g-missing",
+          }, repr(data))
+    check("最近会话: 畸形 timestamp 回退安全值 0",
+          all(by_id.get(target, {}).get("last_ts") == 0 for target in (
+              "g-none", "g-text", "g-huge", "g-nan", "g-inf", "g-obj", "g-missing",
+          )), repr(by_id))
+    check("最近会话: 正常 int/float/字符串 timestamp 保持兼容",
+          by_id.get("g-int", {}).get("last_ts") == 100
+          and by_id.get("g-str", {}).get("last_ts") == 160
+          and by_id.get("g-float", {}).get("last_ts") == 150.5, repr(by_id))
+    try:
+        json.dumps(data, allow_nan=False)
+        finite = True
+    except ValueError:
+        finite = False
+    check("最近会话: 响应 JSON 不含 NaN/Infinity", finite, repr(data))
+
+
+def test_sessions_api_normalize_failure_returns_200():
+    main = make_main(FakeStorage(), dashboard=FakeDashboard(),
+                     transcript=FakeTranscript(records=[{"session_key": "qq:group:g1"}]))
+    original = api_mod._normalize_sessions
+
+    def boom(records):
+        raise RuntimeError("normalize boom")
+
+    api_mod._normalize_sessions = boom
+    try:
+        resp = asyncio.run(main.api.get_sessions(FakeRequest(headers=auth_headers())))
+    finally:
+        api_mod._normalize_sessions = original
+    data = body_of(resp)
+    check("最近会话: 归一化异常时仍返回 200 + 空列表",
+          status_of(resp) == 200 and data.get("supported") is False
+          and data.get("sessions") == [], repr(data))
+
+
+def test_sessions_api_positional_fallback():
+    transcript = FakeTranscriptPositional([
+        {"session_key": "qq:group:g9", "ts": 10, "text": "x", "meta": {}},
+    ])
+    main = make_main(FakeStorage(), dashboard=FakeDashboard(), transcript=transcript)
+    resp = asyncio.run(main.api.get_sessions(FakeRequest(headers=auth_headers())))
+    data = body_of(resp)
+    check("最近会话: 关键字参数 TypeError 时回退位置参数",
+          data.get("supported") is True
+          and [item["target_id"] for item in data.get("sessions", [])] == ["g9"],
+          repr(data))
+    check("最近会话: 回退调用仍传 default 窗口/limit",
+          transcript.calls == [{"seconds": 7 * 86400, "limit": 200}],
+          repr(transcript.calls))
+
+
+def test_ui_sessions_and_copy_controls():
+    js = ui_mod.JS
+    check("UI: 请求插件自己的 sessions API", "/api/sessions" in js)
+    check("UI: 加载最近会话函数", "ghwLoadSessions" in js and "ghwState.sessions" in js)
+    check("UI: 目标行含最近会话下拉",
+          "ghw-t-session" in js and "ghwOnSessionPick" in js
+          and "ghwSessionValue" in js)
+    check("UI: 手动 ID 输入保留",
+          "ghw-t-id" in js and "手动输入" in js and "ghwCollectTargets" in js)
+    check("UI: 不再生成旧群聊选择下拉",
+          "ghw-t-group" not in js and "选择群聊" not in js
+          and "ghwLoadGroups" not in js and "ghwOnGroupPick" not in js
+          and "/api/groups" not in js)
+    check("UI: 最近会话仍走 /api/sessions",
+          "ghwLoadSessions" in js and "/api/sessions" in js)
+    check("UI: 编辑旧目标时回填并匹配会话",
+          "ghwPreserveSession" in js and "target.target_id" in js)
+    check("UI: 列表 URL 复制按钮使用 data-url",
+          "ghwCopyUrl" in js and 'data-url="' in js
+          and "ghwEsc(config.webhook_url)" in js)
+    check("UI: 复制 fallback 使用 textarea + execCommand",
+          "document.execCommand('copy')" in js and "createElement('textarea')" in js)
+    check("UI: 复制成功显示短暂状态",
+          "ghwCopyStatus" in js and "已复制" in js)
+    check("UI: secret 一次性复制仍可用",
+          "data-copy=" in js and "ghwCopyData(this)" in js
+          and "ghwCopyData" in js and "getAttribute('data-copy')" in js)
+
+
 
 
 def test_lifecycle_routes_and_view():
@@ -712,10 +947,13 @@ def test_lifecycle_routes_and_view():
           "GitHubWebhook" in dashboard.views)
     check("生命周期: 注册 Dashboard API",
           any(path == "/api/configs" for path, _ in main.sdk.router.routes))
+    check("生命周期: 注册 sessions API",
+          ("/api/sessions", "GET") in main.sdk.router.routes)
 
     asyncio.run(main.on_unload(None))
     check("生命周期: 注销 webhook 路由", "/1001_ab12" in main.sdk.router.unregistered)
     check("生命周期: 注销 API 路由", "/api/configs" in main.sdk.router.unregistered)
+    check("生命周期: 注销 sessions API", "/api/sessions" in main.sdk.router.unregistered)
     check("生命周期: 注销 view", "GitHubWebhook" in dashboard.unregistered)
 
 
@@ -743,6 +981,12 @@ for test in [
     test_api_without_dashboard_rejected,
     test_api_history_and_delete_keeps_data,
     test_groups_best_effort,
+    test_sessions_api_auth_and_unsupported,
+    test_sessions_api_dedup_filter_and_privacy,
+    test_sessions_api_malformed_timestamps,
+    test_sessions_api_normalize_failure_returns_200,
+    test_sessions_api_positional_fallback,
+    test_ui_sessions_and_copy_controls,
     test_lifecycle_routes_and_view,
     test_load_without_dashboard,
 ]:
