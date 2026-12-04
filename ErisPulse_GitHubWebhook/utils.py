@@ -10,6 +10,19 @@ def generate_uuid_short(length=4):
     return uuid.uuid4().hex[:length]
 
 
+def secret_hint(secret):
+    """生成仅用于展示的 secret 掩码，绝不返回明文。
+
+    短 secret（<5 字符）无法只保留少量首尾，统一返回全量掩码，
+    避免暴露全部或大部分明文；较长 secret 仅保留首尾各 2 字符。
+    """
+    if not secret:
+        return None
+    if len(secret) < 5:
+        return "••••"
+    return f"{secret[:2]}…{secret[-2:]}"
+
+
 def verify_signature(payload, signature, secret):
     if not signature or not secret:
         return False

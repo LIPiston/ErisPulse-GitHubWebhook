@@ -10,6 +10,81 @@ def _md5(text: str) -> str:
     return hashlib.md5((text or "").encode("utf-8")).hexdigest()
 
 
+def _legacy_target(config: dict) -> dict:
+    return {
+        "platform": config.get("platform"),
+        "target_type": config.get("target_type") or "group",
+        "target_id": config.get("target_id"),
+        "bot_id": config.get("bot_id"),
+    }
+
+
+def config_targets(config: dict) -> list:
+    """返回规范化的目标列表；旧配置自动回退到顶层三字段。"""
+    targets = config.get("targets")
+    result = []
+    if isinstance(targets, list):
+        for target in targets:
+            if not isinstance(target, dict):
+                continue
+            result.append({
+                "platform": target.get("platform", config.get("platform")),
+                "target_type": target.get("target_type") or "group",
+                "target_id": target.get("target_id"),
+                "bot_id": target.get("bot_id"),
+            })
+    return result or [_legacy_target(config)]
+
+
+def primary_target(config: dict) -> dict:
+    """主目标：顶层旧字段始终镜像它。"""
+    targets = config.get("targets")
+    if isinstance(targets, list) and targets and isinstance(targets[0], dict):
+        target = targets[0]
+        return {
+            "platform": target.get("platform", config.get("platform")),
+            "target_type": target.get("target_type") or "group",
+            "target_id": target.get("target_id"),
+            "bot_id": target.get("bot_id"),
+        }
+    return _legacy_target(config)
+
+
+def is_primary_target(config: dict, target: dict) -> bool:
+    primary = primary_target(config)
+    return (
+        primary.get("platform") == target.get("platform")
+        and primary.get("target_type") == target.get("target_type")
+        and str(primary.get("target_id")) == str(target.get("target_id"))
+    )
+
+
+def state_key(config: dict, target: dict, repo: str = None) -> str:
+    """状态/去重 key。
+
+    主目标沿用旧 key，保证升级后 release 快照 / PR 增量 / 文档去重连续；
+    附加目标按 config + 目标维度隔离（6A）。
+    """
+    repo = repo if repo is not None else config.get("repo", "")
+    if is_primary_target(config, target):
+        return f"github_webhook:state:{target.get('target_id')}:{repo}"
+    return (
+        f"github_webhook:state:{config.get('uuid')}:"
+        f"{target.get('platform')}:{target.get('target_type')}:"
+        f"{target.get('target_id')}:{repo}"
+    )
+
+
+def history_key(config: dict, target: dict) -> str:
+    """历史 key：主目标沿用旧 key，附加目标按平台+目标隔离。"""
+    if is_primary_target(config, target):
+        return f"github_webhook:history:{target.get('target_id')}"
+    return (
+        f"github_webhook:history:{target.get('platform')}:"
+        f"{target.get('target_type')}:{target.get('target_id')}"
+    )
+
+
 def object_key(event_type: str, event_data: dict) -> str:
     """事件所属业务对象的键（同一对象的事件共享状态）。"""
     if event_type == "push":
@@ -75,11 +150,17 @@ def pr_delta(prev: dict, event_data: dict) -> dict:
 
 
 class ObjectState:
-    """单个监听（target_id + repo）的对象状态，持久化到 sdk.storage。"""
+    """单个监听目标的对象状态，持久化到 sdk.storage。
 
-    def __init__(self, storage, target_id, repo, ttl=DEFAULT_STATE_TTL):
+    兼容旧调用 ``ObjectState(storage, target_id, repo)``；新代码推荐直接传入
+    由 ``state_key()`` 计算出的完整 key。
+    """
+
+    def __init__(self, storage, target_id=None, repo=None, ttl=DEFAULT_STATE_TTL, key=None):
         self._storage = storage
-        self._key = f"github_webhook:state:{target_id}:{repo}"
+        if key is None:
+            key = f"github_webhook:state:{target_id}:{repo}"
+        self._key = key
         self._ttl = ttl
         self._data = None
 

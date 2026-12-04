@@ -196,6 +196,16 @@ _STRINGS = {
         "cmd.history_line": "{time} | {event}\n",
         "cmd.history_failed": "获取历史失败，请稍后重试",
 
+        # —— Dashboard API ——
+        "api.unauthorized": "未授权，请先登录 Dashboard",
+        "api.bad_json": "请求体不是有效的 JSON 对象",
+        "api.bad_repo": "仓库格式错误，应为 owner/name",
+        "api.bad_events": "事件列表无效或为空",
+        "api.bad_targets": "目标列表无效，请至少填写平台与目标 ID",
+        "api.not_found": "配置不存在",
+        "api.bad_paging": "分页参数无效",
+        "api.bad_target": "目标序号无效",
+
         # —— 错误通知 ——
         "err.notify_title": "警告：GitHub Webhook 处理失败",
         "err.notify_repo": "仓库: {repo}",
@@ -399,6 +409,16 @@ _STRINGS = {
         "cmd.history_view": "Last {count} records of {repo}:\n\n",
         "cmd.history_line": "{time} | {event}\n",
         "cmd.history_failed": "Failed to load history, please try again later",
+
+        # —— Dashboard API ——
+        "api.unauthorized": "Unauthorized, please sign in to Dashboard first",
+        "api.bad_json": "Request body is not a valid JSON object",
+        "api.bad_repo": "Invalid repository, expected owner/name",
+        "api.bad_events": "Event list is invalid or empty",
+        "api.bad_targets": "Target list is invalid; platform and target ID are required",
+        "api.not_found": "Configuration not found",
+        "api.bad_paging": "Invalid pagination parameters",
+        "api.bad_target": "Invalid target index",
 
         # —— Error notification ——
         "err.notify_title": "Warning: GitHub webhook processing failed",
