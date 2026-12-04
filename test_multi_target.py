@@ -132,7 +132,7 @@ class FakeTarget:
     async def Markdown(self, text):
         return await self._record("Markdown", text)
 
-    async def Image(self, data, stream=False):
+    async def Image(self, data):
         return await self._record("Image", data)
 
 
@@ -468,6 +468,36 @@ def test_target_failure_isolation_and_bot():
     check("多目标: 错误通知发往可用目标",
           any("处理失败" in str(c.get("payload", "")) or "Webhook" in str(c.get("payload", ""))
               for c in tg.calls if c["method"] == "Text"), repr(tg.calls))
+
+
+def test_render_sends_image_with_core_signature():
+    png = b"\x89PNG\r\n\x1a\nfake-card-bytes"
+    adapter = FakeAdapter("qq", sends=["Html", "Markdown", "Text", "Image"])
+    main = make_main(FakeStorage(), adapters={"qq": adapter})
+    main.sdk.config.data["GitHubWebhook"]["render_card"] = True
+    main.sdk.module = {
+        "Takumi": types.SimpleNamespace(
+            render_html=lambda document, **kwargs: png),
+    }
+    config = {
+        "uuid": "render1", "schema_version": 2, "webhook_path": "/g1_render1",
+        "repo": "a/b", "events": ["push"], "webhook_secret": None,
+        "enabled": True, "secret_hint": None,
+        "platform": "qq", "target_type": "group", "target_id": "g1",
+        "targets": [
+            {"platform": "qq", "target_type": "group", "target_id": "g1", "bot_id": None},
+        ],
+    }
+    target = config["targets"][0]
+
+    asyncio.run(main._send_to_target(config, target, "push", push_event(), "a/b"))
+
+    images = [c for c in adapter.calls if c["method"] == "Image"]
+    fallbacks = [c for c in adapter.calls if c["method"] in ("Html", "Markdown")]
+    check("渲染: 卡片 PNG 按核心 Image(file) 签名发送",
+          images and images[0]["payload"] == png, repr(adapter.calls))
+    check("渲染: 发图成功不回退 Html/Markdown",
+          not fallbacks, repr(fallbacks))
 
 
 def test_secret_hint_short_secret_masked():
@@ -973,6 +1003,7 @@ for test in [
     test_add_command_writes_v2_structure,
     test_list_command_uses_persisted_webhook_path,
     test_target_failure_isolation_and_bot,
+    test_render_sends_image_with_core_signature,
     test_state_keys_isolated_per_target,
     test_secret_hint_short_secret_masked,
     test_api_auth_and_secret_masking,

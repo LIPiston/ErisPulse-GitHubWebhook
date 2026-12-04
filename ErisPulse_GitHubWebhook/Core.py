@@ -610,7 +610,7 @@ class Main(BaseModule):
             return True
 
         try:
-            await send.To(target_type, target_id).Image(png, stream=True)
+            await send.To(target_type, target_id).Image(png)
         except Exception as e:
             self.logger.warning(f"渲染卡片发送失败，回退富文本: {e}")
             return False
