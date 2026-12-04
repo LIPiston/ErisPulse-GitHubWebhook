@@ -500,6 +500,97 @@ def test_render_sends_image_with_core_signature():
           not fallbacks, repr(fallbacks))
 
 
+def _release_event(action, body, assets=None, release_id=4096):
+    return {
+        "action": action,
+        "release": {
+            "id": release_id,
+            "tag_name": "v0.9.9",
+            "body": body,
+            "assets": assets or [],
+        },
+        "repository": {"full_name": "a/b"},
+        "sender": {"login": "alice"},
+    }
+
+
+def _run_release_batch(events):
+    async def runner():
+        main = make_main(FakeStorage())
+        calls = []
+
+        async def capture(config, event_type, event_data, repo):
+            calls.append({
+                "event_type": event_type,
+                "event_data": event_data,
+                "repo": repo,
+            })
+
+        main._send_single_event = capture
+        config = {"uuid": "rel1", "target_id": "g1", "repo": "a/b"}
+        for event_data in events:
+            await main._queue_event(config, "release", event_data, "a/b")
+        await main._event_queue["rel1:a/b:release"]["task"]
+        return calls
+
+    return asyncio.run(runner())
+
+
+def test_release_queue_preserves_published_over_edited():
+    calls = _run_release_batch([
+        _release_event("published", "published body", [{"name": "old.zip"}]),
+        _release_event("released", "released body", [{"name": "released.zip"}]),
+        _release_event("edited", "edited body", [{"name": "new.zip"}]),
+    ])
+
+    check("发布队列: 同一批只发送 1 次", len(calls) == 1, repr(calls))
+    sent = calls[0] if calls else {}
+    event_data = sent.get("event_data", {})
+    release = event_data.get("release", {})
+    check("发布队列: published 不被 edited 覆盖",
+          sent.get("event_type") == "release"
+          and event_data.get("action") == "published", repr(event_data))
+    check("发布队列: release 数据取最新 edited",
+          release.get("body") == "edited body"
+          and release.get("assets") == [{"name": "new.zip"}], repr(release))
+
+
+def test_release_queue_edited_only_keeps_latest():
+    calls = _run_release_batch([
+        _release_event("edited", "first edit", [{"name": "first.zip"}]),
+        _release_event("edited", "second edit", [{"name": "second.zip"}]),
+    ])
+
+    check("发布队列: edited-only 只发送 1 次", len(calls) == 1, repr(calls))
+    sent = calls[0] if calls else {}
+    event_data = sent.get("event_data", {})
+    release = event_data.get("release", {})
+    check("发布队列: edited-only 保持最新 edited",
+          event_data.get("action") == "edited"
+          and release.get("body") == "second edit"
+          and release.get("assets") == [{"name": "second.zip"}], repr(event_data))
+
+
+def test_release_queue_does_not_promote_across_releases():
+    calls = _run_release_batch([
+        _release_event("published", "other release body",
+                       [{"name": "other.zip"}], release_id=5000),
+        _release_event("edited", "target release edit",
+                       [{"name": "target.zip"}], release_id=4096),
+    ])
+
+    check("发布队列: 跨 release 只发送 1 次", len(calls) == 1, repr(calls))
+    sent = calls[0] if calls else {}
+    event_data = sent.get("event_data", {})
+    release = event_data.get("release", {})
+    check("发布队列: 其他 release 的 published 不提升当前 edited",
+          event_data.get("action") == "edited", repr(event_data))
+    check("发布队列: 当前 edited 的 release 数据保持",
+          release.get("id") == 4096
+          and release.get("body") == "target release edit"
+          and release.get("assets") == [{"name": "target.zip"}], repr(release))
+
+
 def test_secret_hint_short_secret_masked():
     for short in ("a", "ab", "abc", "abcd"):
         hint = secret_hint(short)
@@ -1004,6 +1095,9 @@ for test in [
     test_list_command_uses_persisted_webhook_path,
     test_target_failure_isolation_and_bot,
     test_render_sends_image_with_core_signature,
+    test_release_queue_preserves_published_over_edited,
+    test_release_queue_edited_only_keeps_latest,
+    test_release_queue_does_not_promote_across_releases,
     test_state_keys_isolated_per_target,
     test_secret_hint_short_secret_masked,
     test_api_auth_and_secret_masking,

@@ -1137,12 +1137,8 @@ class Main(BaseModule):
                 if old_task and not old_task.done():
                     old_task.cancel()
 
-                if event_type == "release":
-                    queue_item["events"] = [event_data]
-                    queue_item["updated_at"] = time.time()
-                else:
-                    queue_item["events"].append(event_data)
-                    queue_item["updated_at"] = time.time()
+                queue_item["events"].append(event_data)
+                queue_item["updated_at"] = time.time()
 
                 queue_item["task"] = asyncio.create_task(
                     self._process_event_queue(queue_key)
@@ -1176,6 +1172,17 @@ class Main(BaseModule):
 
             if event_type == "release":
                 event_data = events[-1]
+                if event_data.get("action") == "edited":
+                    release_key = object_key("release", event_data)
+                    for publish_action in ("published", "prereleased", "released"):
+                        if any(
+                            e.get("action") == publish_action
+                            and object_key("release", e) == release_key
+                            for e in events
+                        ):
+                            event_data = dict(event_data)
+                            event_data["action"] = publish_action
+                            break
                 await self._send_single_event(config, event_type, event_data, repo)
             elif event_type == "push":
                 combined_event = self._combine_push_events(events)
